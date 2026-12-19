@@ -1,171 +1,363 @@
-import os
-import sqlite3
+"""
+Guts Monitor V2 - Telegram bot entry point.
+Private, owner-only account-tracking bot. See README_V2_AR.md for setup.
+"""
+import datetime
+import logging
 import time
-from datetime import timedelta
+
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
-TOKEN = os.getenv("BOT_TOKEN")
-DB = "guts_monitor.db"
+import backup
+import config
+import database
+import instagram_check
+import utils
+from keyboards import ban_type_keyboard, confirm_cancel_keyboard
 
-def conn():
-    return sqlite3.connect(DB)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("guts_monitor")
 
-def init_db():
-    with conn() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS accounts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            ban_type TEXT NOT NULL,
-            started_at INTEGER NOT NULL,
-            photo_id TEXT,
-            active INTEGER NOT NULL DEFAULT 1,
-            finished_at INTEGER
-        )""")
 
-def fmt(seconds):
-    d, rem = divmod(max(0, seconds), 86400)
-    h, rem = divmod(rem, 3600)
-    m, s = divmod(rem, 60)
-    if d:
-        return f"{d}d {h}h {m}m {s}s"
-    return f"{h}h {m}m {s}s"
+# ---------------- access control ----------------
 
+def owner_only(handler):
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = update.effective_user.id
+        owner_id = database.get_owner_id()
+        if owner_id is None:
+            database.claim_owner(user_id)
+            owner_id = user_id
+            await update.effective_message.reply_text(
+                "✅ You have been set as the owner of this bot. Only you can use it from now on."
+            )
+        if user_id != owner_id:
+            await update.effective_message.reply_text(utils.not_authorized_text())
+            return
+        return await handler(update, context)
+    return wrapped
+
+
+# ---------------- basic commands ----------------
+
+@owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Guts Monitor\\n\\n"
-        "الأوامر:\\n"
-        "/add - إضافة حساب للمراقبة\\n"
-        "/list - الحسابات النشطة\\n"
-        "/status - حالة البوت\\n"
-        "/history - الحسابات المكتملة\\n"
-        "/test - تجربة الإشعار\\n"
-        "/unban - تأكيد عودة حساب\\n"
-        "/help - المساعدة\\n\\n"
-        "تنبيه: تأكيد فك الحظر يدوي في هذه النسخة."
+        "Guts Monitor V2\n\n"
+        "Commands:\n"
+        "/add - add an account to monitor\n"
+        "/list [type] - active accounts\n"
+        "/history [type] - completed accounts\n"
+        "/stats - dashboard\n"
+        "/search <username|GM-ID> - search\n"
+        "/recent - recent activity\n"
+        "/unban <username> - confirm an account is back\n"
+        "/test - send a sample notification\n"
+        "/settings - bot settings\n"
+        "/help - this message"
     )
 
+
+@owner_only
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await start(update, context)
 
-async def add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["adding"] = "username"
-    await update.message.reply_text("أرسل اسم المستخدم بدون @.")
 
-async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = context.user_data.get("adding")
-    if not state:
-        return
-    value = update.message.text.strip()
-    if state == "username":
-        context.user_data["new_username"] = value.lstrip("@")
-        context.user_data["adding"] = "type"
-        await update.message.reply_text("أرسل نوع الحظر، مثال: Disabled")
-    elif state == "type":
-        context.user_data["new_type"] = value
-        context.user_data["adding"] = "photo"
-        await update.message.reply_text("أرسل صورة للحساب، أو اكتب skip لتجاوز الصورة.")
-    elif state == "photo":
-        if value.lower() == "skip":
-            photo_id = None
-        else:
-            await update.message.reply_text("لم أستلم صورة. أرسل صورة أو اكتب skip.")
-            return
-        with conn() as c:
-            c.execute("INSERT INTO accounts(username,ban_type,started_at,photo_id) VALUES(?,?,?,?)",
-                      (context.user_data["new_username"], context.user_data["new_type"], int(time.time()), photo_id))
-        context.user_data.clear()
-        await update.message.reply_text("تمت إضافة الحساب وبدأ عداد الانتظار.")
+@owner_only
+async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = database.get_owner_id()
+    last_backup = database.get_setting("last_backup_at")
+    last_backup_text = (
+        time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(last_backup))) if last_backup else "never yet"
+    )
+    failures = database.get_setting("check_consecutive_failures") or "0"
+    await update.message.reply_text(
+        "⚙️ Settings\n"
+        f"Owner ID: {owner_id}\n"
+        f"Database path: {config.DB_PATH}\n"
+        f"Periodic check: {'on' if config.PERIODIC_CHECK_ENABLED else 'off'} "
+        f"(every {config.CHECK_INTERVAL_MINUTES}m, {failures} consecutive failures)\n"
+        f"Last backup: {last_backup_text}"
+    )
 
-async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("adding") != "photo":
-        return
-    photo_id = update.message.photo[-1].file_id
-    with conn() as c:
-        c.execute("INSERT INTO accounts(username,ban_type,started_at,photo_id) VALUES(?,?,?,?)",
-                  (context.user_data["new_username"], context.user_data["new_type"], int(time.time()), photo_id))
+
+# ---------------- /add flow ----------------
+
+@owner_only
+async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text("تمت إضافة الحساب وبدأ عداد الانتظار.")
+    context.user_data["step"] = "username"
+    await update.message.reply_text("Send the username, without @.")
 
-async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    with conn() as c:
-        rows = c.execute("SELECT id,username,ban_type,started_at FROM accounts WHERE active=1 ORDER BY id DESC").fetchall()
-    if not rows:
-        await update.message.reply_text("لا توجد حسابات نشطة.")
-        return
-    lines = ["الحسابات النشطة:"]
-    for i, u, t, started in rows:
-        lines.append(f"{i}. @{u} | {t} | {fmt(int(time.time())-started)}")
-    await update.message.reply_text("\\n".join(lines))
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    with conn() as c:
-        active = c.execute("SELECT COUNT(*) FROM accounts WHERE active=1").fetchone()[0]
-        done = c.execute("SELECT COUNT(*) FROM accounts WHERE active=0").fetchone()[0]
-    await update.message.reply_text(f"حالة البوت: يعمل\\nالحسابات النشطة: {active}\\nالمكتملة: {done}")
-
-async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    with conn() as c:
-        rows = c.execute("SELECT username,ban_type,started_at,finished_at FROM accounts WHERE active=0 ORDER BY finished_at DESC LIMIT 30").fetchall()
-    if not rows:
-        await update.message.reply_text("لا يوجد سجل مكتمل حتى الآن.")
-        return
-    lines = ["سجل الحسابات المكتملة:"]
-    for u, t, started, finished in rows:
-        lines.append(f"@{u} | {t} | TAT: {fmt(finished-started)}")
-    await update.message.reply_text("\\n".join(lines))
-
-async def send_unban_notice(message, username, ban_type, tat, photo_id=None):
-    caption = (f"🟢 UNBANNED\\n\\n"
-               f"you can use @{username} again\\n\\n"
-               f"TAT: {tat}\\n"
-               f"Type: {ban_type}\\n\\n"
-               f"By: z1.sv")
-    if photo_id:
-        await message.reply_photo(photo_id, caption=caption)
-    else:
-        await message.reply_text(caption)
-
-async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    with conn() as c:
-        row = c.execute("SELECT username,ban_type,started_at,photo_id FROM accounts WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
-    if not row:
-        await update.message.reply_text("أضف حسابًا أولًا باستخدام /add.")
-        return
-    u, t, started, photo = row
-    await send_unban_notice(update.message, u, t, fmt(int(time.time())-started), photo)
-
-async def unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+@owner_only
+async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("استخدم الأمر هكذا: /unban اسم_المستخدم")
+        await update.message.reply_text("Usage: /unban username")
         return
     username = context.args[0].lstrip("@")
-    with conn() as c:
-        row = c.execute("SELECT id,ban_type,started_at,photo_id FROM accounts WHERE username=? AND active=1 ORDER BY id DESC LIMIT 1", (username,)).fetchone()
-        if not row:
-            await update.message.reply_text("لم أجد حسابًا نشطًا بهذا الاسم.")
+    account = database.get_active_by_username(username)
+    if not account:
+        await update.message.reply_text(f"No active account found for @{username}.")
+        return
+    finished_at = database.unban_account(account["id"])
+    tat_text = utils.fmt_duration(finished_at - account["started_at"])
+    text = utils.unban_notice_text(username, database.gm_id(account["id"]), tat_text, account["ban_type"])
+    if account["photo_id"]:
+        await update.message.reply_photo(account["photo_id"], caption=text)
+    else:
+        await update.message.reply_text(text)
+
+
+@owner_only
+async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Fully automatic sample notification. Never touches the real database or stats."""
+    sample_tat = utils.fmt_duration(8129)  # fixed, readable sample duration
+    text = utils.unban_notice_text(
+        config.TEST_PLACEHOLDER_USERNAME, config.TEST_GM_ID, sample_tat, config.BAN_TYPES[1]
+    )
+    try:
+        with open(config.TEST_PLACEHOLDER_IMAGE, "rb") as f:
+            await update.message.reply_photo(f, caption=text)
+    except FileNotFoundError:
+        await update.message.reply_text(text)
+
+
+async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = database.get_owner_id()
+    if owner_id is None or update.effective_user.id != owner_id:
+        return
+    if context.user_data.get("step") != "photo":
+        return
+    photo_id = update.message.photo[-1].file_id
+    context.user_data["photo_id"] = photo_id
+    context.user_data["step"] = "confirm"
+    await send_preview(update.message, context)
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = database.get_owner_id()
+    user_id = update.effective_user.id
+
+    raw = update.message.text.strip()
+
+    # command-format validation: a known command word sent without a leading "/"
+    first_word = raw.split()[0].lower() if raw else ""
+    if first_word in config.KNOWN_COMMANDS and not context.user_data.get("step"):
+        await update.message.reply_text(utils.invalid_command_format_text(first_word))
+        return
+
+    if owner_id is None or user_id != owner_id:
+        return  # silently ignore free text from non-owners; commands already gate access
+
+    step = context.user_data.get("step")
+    if not step:
+        return
+
+    if step == "username":
+        username = raw.lstrip("@")
+        if database.username_exists(username):
+            await update.message.reply_text("⚠️ This username was previously added.")
+        context.user_data["username"] = username
+        context.user_data["step"] = "ban_type"
+        await update.message.reply_text("Choose the ban type:", reply_markup=ban_type_keyboard())
+
+    elif step == "custom_type":
+        context.user_data["ban_type"] = raw
+        context.user_data["step"] = "photo"
+        await update.message.reply_text("Send a photo for this account.")
+
+    else:
+        return  # waiting on a button press (ban_type / confirm) or a photo — ignore stray text
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    owner_id = database.get_owner_id()
+    if owner_id is None or query.from_user.id != owner_id:
+        await query.answer(utils.not_authorized_text(), show_alert=True)
+        return
+    await query.answer()
+
+    data = query.data
+    if data.startswith("bantype:"):
+        chosen = data.split(":", 1)[1]
+        if chosen == "Other":
+            context.user_data["step"] = "custom_type"
+            await query.edit_message_text("Send the custom ban type.")
+        else:
+            context.user_data["ban_type"] = chosen
+            context.user_data["step"] = "photo"
+            await query.edit_message_text(f"Ban type: {chosen}\n\nNow send a photo for this account.")
+
+    elif data == "confirm:save":
+        d = context.user_data
+        if not all(k in d for k in ("username", "ban_type", "photo_id")):
+            await query.edit_message_text("Something went missing — please run /add again.")
+            context.user_data.clear()
             return
-        account_id, ban_type, started, photo = row
-        finished = int(time.time())
-        c.execute("UPDATE accounts SET active=0,finished_at=? WHERE id=?", (finished, account_id))
-    await send_unban_notice(update.message, username, ban_type, fmt(finished-started), photo)
+        account_id = database.add_account(d["username"], d["ban_type"], d["photo_id"])
+        context.user_data.clear()
+        await query.edit_message_caption(
+            caption=f"✅ Saved as {database.gm_id(account_id)}."
+        ) if query.message.photo else await query.edit_message_text(
+            f"✅ Saved as {database.gm_id(account_id)}."
+        )
+
+    elif data == "confirm:cancel":
+        context.user_data.clear()
+        if query.message.photo:
+            await query.edit_message_caption(caption="❌ Cancelled. Nothing was saved.")
+        else:
+            await query.edit_message_text("❌ Cancelled. Nothing was saved.")
+
+
+async def send_preview(message, context: ContextTypes.DEFAULT_TYPE):
+    d = context.user_data
+    caption = (
+        f"Preview\n"
+        f"Username: @{d['username']}\n"
+        f"Type: {d['ban_type']}"
+    )
+    await message.reply_photo(d["photo_id"], caption=caption, reply_markup=confirm_cancel_keyboard())
+
+
+# ---------------- listing / history / search / stats / recent ----------------
+
+@owner_only
+async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ban_type = " ".join(context.args) if context.args else None
+    rows = database.list_active(ban_type)
+    if not rows:
+        await update.message.reply_text("No active accounts.")
+        return
+    now = int(time.time())
+    lines = ["Active accounts:"]
+    for r in rows:
+        lines.append(
+            f"{utils.status_icon(True)} {database.gm_id(r['id'])} | @{r['username']} | "
+            f"{r['ban_type']} | {utils.fmt_duration(now - r['started_at'])}"
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+@owner_only
+async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ban_type = " ".join(context.args) if context.args else None
+    rows = database.list_history(ban_type)
+    if not rows:
+        await update.message.reply_text("No completed accounts yet.")
+        return
+    lines = ["Completed accounts:"]
+    for r in rows:
+        lines.append(
+            f"{utils.status_icon(False)} {database.gm_id(r['id'])} | @{r['username']} | "
+            f"{r['ban_type']} | TAT: {utils.fmt_duration(r['finished_at'] - r['started_at'])}"
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+@owner_only
+async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /search username  or  /search GM-0007")
+        return
+    rows = database.search_accounts(" ".join(context.args))
+    if not rows:
+        await update.message.reply_text("No matching records.")
+        return
+    now = int(time.time())
+    lines = []
+    for r in rows:
+        active = bool(r["active"])
+        tat = utils.fmt_duration((r["finished_at"] - r["started_at"]) if not active else (now - r["started_at"]))
+        lines.append(
+            f"{utils.status_icon(active)} {database.gm_id(r['id'])} | @{r['username']} | "
+            f"{r['ban_type']} | {utils.status_label(active)} | TAT: {tat}"
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+@owner_only
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = database.get_stats()
+    await update.message.reply_text(
+        "📊 Stats\n"
+        f"Active Accounts: {s['active']}\n"
+        f"Total Unbanned: {s['unbanned']}\n"
+        f"Average TAT: {utils.fmt_duration(s['avg_tat_seconds'])}\n"
+        f"Total Monitored: {s['total']}"
+    )
+
+
+@owner_only
+async def recent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = database.get_recent_activity()
+    if not rows:
+        await update.message.reply_text("No activity yet.")
+        return
+    lines = ["🕒 Recent activity:"]
+    for r in rows:
+        when = time.strftime("%Y-%m-%d %H:%M", time.gmtime(r["created_at"]))
+        action = "Account Added" if r["event_type"] == "added" else "Account Unbanned"
+        lines.append(f"{when} | {database.gm_id(r['account_id'])} | @{r['username']} | {action}")
+    await update.message.reply_text("\n".join(lines))
+
+
+# ---------------- startup ----------------
 
 def main():
-    if not TOKEN:
-        raise RuntimeError("ضع BOT_TOKEN في متغيرات الاستضافة، ولا تشاركه في المحادثات.")
-    init_db()
-    app = Application.builder().token(TOKEN).build()
+    if not config.BOT_TOKEN:
+        raise RuntimeError("Set BOT_TOKEN as an environment variable — never hardcode it.")
+
+    database.init_db()
+
+    app = Application.builder().token(config.BOT_TOKEN).build()
+
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("add", add))
+    app.add_handler(CommandHandler("settings", settings_cmd))
+    app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("list", list_cmd))
-    app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("history", history))
-    app.add_handler(CommandHandler("test", test))
-    app.add_handler(CommandHandler("unban", unban))
+    app.add_handler(CommandHandler("history", history_cmd))
+    app.add_handler(CommandHandler("search", search_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("recent", recent_cmd))
+    app.add_handler(CommandHandler("unban", unban_cmd))
+    app.add_handler(CommandHandler("test", test_cmd))
+
+    app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+
+    if app.job_queue is not None:
+        if config.PERIODIC_CHECK_ENABLED:
+            app.job_queue.run_repeating(
+                instagram_check.run_periodic_check_job,
+                interval=config.CHECK_INTERVAL_MINUTES * 60,
+                first=60,
+            )
+        app.job_queue.run_daily(
+            backup.run_daily_backup_job,
+            time=datetime.time(hour=config.BACKUP_HOUR_UTC, tzinfo=datetime.timezone.utc),
+        )
+    else:
+        logger.warning(
+            "JobQueue not available — install with: pip install \"python-telegram-bot[job-queue]\". "
+            "Periodic checks and auto-backup are disabled."
+        )
+
+    logger.info("Guts Monitor V2 starting...")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
