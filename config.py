@@ -46,7 +46,7 @@ COLORS = {
 }
 
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
-TEST_PLACEHOLDER_IMAGE = os.path.join(ASSETS_DIR, "test_placeholder.png")
+TEST_PLACEHOLDER_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_placeholder.png")
 
 KNOWN_COMMANDS = {
     "start", "help", "add", "list", "history", "search", "stats", "recent",
