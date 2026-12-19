@@ -1,25 +1,19 @@
 """
-Guts Monitor V2 - Database layer (SQLite)
+Guts Monitor V2 - Database layer (SQLite).
 
-Schema:
-  accounts(id, username, ban_type, photo_id, started_at, finished_at, active)
-    - id is the sequential GM ID source: GM-0001 == id 1 (zero-padded to 4 digits).
-    - A username can appear multiple times (re-added after being closed) — each row
-      gets its own id/GM ID and the previous row is left untouched in history.
-  activity(id, event_type, account_id, username, created_at)
-    - event_type: 'added' | 'unbanned'
-  settings(key, value)
-    - key/value store for owner_id, periodic-check bookkeeping, etc.
+accounts(id, username, ban_type, photo_id, started_at, finished_at, active, check_hits)
+  - id is the internal row id (not shown to the user).
+  - check_hits counts consecutive "reachable" checks for an active account.
+activity(id, event_type, account_id, username, created_at)
+  - event_type: 'added' | 'unbanned'
+settings(key, value)
+  - owner_id, maintenance, maintenance_eta, check bookkeeping, backup bookkeeping.
 """
 import sqlite3
 import time
 from contextlib import contextmanager
 
 import config
-
-
-def gm_id(account_id: int) -> str:
-    return f"GM-{account_id:04d}"
 
 
 @contextmanager
@@ -44,6 +38,10 @@ def init_db():
             finished_at INTEGER,
             active INTEGER NOT NULL DEFAULT 1
         )""")
+        try:
+            c.execute("ALTER TABLE accounts ADD COLUMN check_hits INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass  # column already exists
         c.execute("""CREATE TABLE IF NOT EXISTS activity (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             event_type TEXT NOT NULL,
@@ -70,7 +68,7 @@ def get_setting(key: str):
 def set_setting(key: str, value: str):
     with get_conn() as c:
         c.execute(
-            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, value),
         )
@@ -87,7 +85,7 @@ def claim_owner(user_id: int):
     set_setting("owner_id", str(user_id))
 
 
-# ---------- accounts: add / duplicate check ----------
+# ---------- accounts ----------
 
 def username_exists(username: str) -> bool:
     with get_conn() as c:
@@ -95,25 +93,28 @@ def username_exists(username: str) -> bool:
         return row is not None
 
 
-def add_account(username: str, ban_type: str, photo_id: str | None) -> int:
+def get_account(account_id: int):
+    with get_conn() as c:
+        return c.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+
+
+def add_account(username: str, ban_type: str, photo_id):
     started_at = int(time.time())
     with get_conn() as c:
         cur = c.execute(
-            "INSERT INTO accounts(username, ban_type, photo_id, started_at, active) "
-            "VALUES(?,?,?,?,1)",
+            "INSERT INTO accounts(username, ban_type, photo_id, started_at, active, check_hits) "
+            "VALUES(?, ?, ?, ?, 1, 0)",
             (username, ban_type, photo_id, started_at),
         )
         account_id = cur.lastrowid
         c.execute(
-            "INSERT INTO activity(event_type, account_id, username, created_at) VALUES(?,?,?,?)",
+            "INSERT INTO activity(event_type, account_id, username, created_at) VALUES(?, ?, ?, ?)",
             ("added", account_id, username, started_at),
         )
     return account_id
 
 
-# ---------- listing / filtering ----------
-
-def list_active(ban_type: str | None = None):
+def list_active(ban_type=None):
     query = "SELECT * FROM accounts WHERE active=1"
     params = []
     if ban_type:
@@ -124,22 +125,17 @@ def list_active(ban_type: str | None = None):
         return c.execute(query, params).fetchall()
 
 
-def list_history(ban_type: str | None = None, since_ts: int | None = None, limit: int = 30):
+def list_history(ban_type=None, limit: int = 30):
     query = "SELECT * FROM accounts WHERE active=0"
     params = []
     if ban_type:
         query += " AND ban_type=?"
         params.append(ban_type)
-    if since_ts:
-        query += " AND finished_at>=?"
-        params.append(since_ts)
     query += " ORDER BY finished_at DESC LIMIT ?"
     params.append(limit)
     with get_conn() as c:
         return c.execute(query, params).fetchall()
 
-
-# ---------- unban ----------
 
 def get_active_by_username(username: str):
     with get_conn() as c:
@@ -152,33 +148,24 @@ def get_active_by_username(username: str):
 def unban_account(account_id: int) -> int:
     finished_at = int(time.time())
     with get_conn() as c:
-        c.execute("UPDATE accounts SET active=0, finished_at=? WHERE id=?", (finished_at, account_id))
+        c.execute(
+            "UPDATE accounts SET active=0, finished_at=?, check_hits=0 WHERE id=?",
+            (finished_at, account_id),
+        )
         row = c.execute("SELECT username FROM accounts WHERE id=?", (account_id,)).fetchone()
         c.execute(
-            "INSERT INTO activity(event_type, account_id, username, created_at) VALUES(?,?,?,?)",
+            "INSERT INTO activity(event_type, account_id, username, created_at) VALUES(?, ?, ?, ?)",
             ("unbanned", account_id, row["username"], finished_at),
         )
     return finished_at
 
 
-# ---------- search ----------
-
-def search_accounts(query: str):
-    query = query.strip()
+def search_accounts(username: str):
     with get_conn() as c:
-        if query.upper().startswith("GM-"):
-            try:
-                target_id = int(query.upper().replace("GM-", "").lstrip("0") or "0")
-            except ValueError:
-                return []
-            return c.execute("SELECT * FROM accounts WHERE id=?", (target_id,)).fetchall()
-        username = query.lstrip("@")
         return c.execute(
             "SELECT * FROM accounts WHERE username=? ORDER BY id DESC", (username,)
         ).fetchall()
 
-
-# ---------- stats ----------
 
 def get_stats():
     with get_conn() as c:
@@ -188,16 +175,9 @@ def get_stats():
         avg_row = c.execute(
             "SELECT AVG(finished_at - started_at) AS avg_tat FROM accounts WHERE active=0"
         ).fetchone()
-        avg_tat = int(avg_row["avg_tat"]) if avg_row["avg_tat"] is not None else 0
-    return {
-        "active": active,
-        "unbanned": unbanned,
-        "total": total,
-        "avg_tat_seconds": avg_tat,
-    }
+    avg_tat = int(avg_row["avg_tat"]) if avg_row["avg_tat"] is not None else 0
+    return {"active": active, "unbanned": unbanned, "total": total, "avg_tat_seconds": avg_tat}
 
-
-# ---------- recent activity ----------
 
 def get_recent_activity(limit: int = 15):
     with get_conn() as c:
@@ -213,12 +193,21 @@ def all_active_accounts():
         return c.execute("SELECT * FROM accounts WHERE active=1").fetchall()
 
 
-def record_check_result(success: bool):
+def increment_check_hits(account_id: int) -> int:
+    with get_conn() as c:
+        c.execute("UPDATE accounts SET check_hits = check_hits + 1 WHERE id=?", (account_id,))
+        row = c.execute("SELECT check_hits FROM accounts WHERE id=?", (account_id,)).fetchone()
+        return row["check_hits"]
+
+
+def reset_check_hits(account_id: int):
+    with get_conn() as c:
+        c.execute("UPDATE accounts SET check_hits = 0 WHERE id=?", (account_id,))
+
+
+def record_check_result(success: bool) -> int:
     failures = int(get_setting("check_consecutive_failures") or "0")
-    if success:
-        failures = 0
-    else:
-        failures += 1
+    failures = 0 if success else failures + 1
     set_setting("check_consecutive_failures", str(failures))
     set_setting("check_last_run", str(int(time.time())))
     return failures

@@ -1,18 +1,17 @@
 """
-Guts Monitor V2 - Periodic Instagram availability check (BEST EFFORT, semi-automatic)
+Guts Monitor V2 - Instagram reachability checks (BEST EFFORT).
 
-IMPORTANT / HONEST LIMITATION:
-Instagram has no official API that reports a public account's "disabled" status,
-and unauthenticated scraping of profile pages is against Instagram's Terms of
-Service and can be rate-limited or blocked at any time. This check is therefore
-a heuristic ALERT ONLY — it never auto-confirms an unban. The owner still
-confirms manually with /unban. Treat every alert from this feature as "go check
-manually", not as ground truth.
+Honest limitation: Instagram has no official API for a public account's
+disabled status, and profile pages can show login walls to bots. A reachable
+page is therefore a signal, not proof. To reduce false positives, an account
+is only auto-marked as unbanned after CONFIRM_HITS consecutive reachable checks.
 
-Approach: periodically request each active account's public profile URL and
-look for signals that the account might be reachable again. If the check
-mechanism itself fails repeatedly (network errors, blocks), the owner is
-alerted that the periodic check is degraded — so it is never silently broken.
+Flow:
+  - Periodic job: checks every active account. Consecutive reachable checks
+    count up; once they reach CONFIRM_HITS the account is marked unbanned and
+    the unban notice is sent. Any unreachable check resets the counter.
+  - On add: one immediate check, then a second check after CONFIRM_DELAY_SECONDS.
+  - If the check mechanism fails repeatedly, the owner is alerted once.
 """
 import logging
 
@@ -20,6 +19,7 @@ import httpx
 
 import config
 import database
+import utils
 
 logger = logging.getLogger(__name__)
 
@@ -27,66 +27,103 @@ PROFILE_URL = "https://www.instagram.com/{username}/"
 UNAVAILABLE_MARKERS = ("Sorry, this page isn't available", "page not found")
 
 
-async def _check_one(client: httpx.AsyncClient, username: str) -> tuple[bool, bool]:
-    """
-    Returns (request_succeeded, looks_available).
-    looks_available is only meaningful when request_succeeded is True.
-    """
+async def check_profile(username: str) -> tuple[bool, bool]:
+    """Returns (request_succeeded, looks_reachable)."""
     try:
-        resp = await client.get(
-            PROFILE_URL.format(username=username),
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=10,
-            follow_redirects=True,
-        )
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                PROFILE_URL.format(username=username),
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=10,
+                follow_redirects=True,
+            )
         if resp.status_code == 404:
             return True, False
         body = resp.text[:20000] if resp.status_code == 200 else ""
-        looks_available = resp.status_code == 200 and not any(m in body for m in UNAVAILABLE_MARKERS)
-        return True, looks_available
+        reachable = resp.status_code == 200 and not any(m in body for m in UNAVAILABLE_MARKERS)
+        return True, reachable
     except Exception:
+        logger.exception("Profile check failed for %s", username)
         return False, False
+
+
+async def is_reachable(username: str):
+    """True / False, or None if the check itself failed."""
+    ok, reachable = await check_profile(username)
+    return reachable if ok else None
+
+
+async def send_unban_notice(bot, chat_id: int, account, finished_at: int):
+    tat_text = utils.fmt_duration(finished_at - account["started_at"])
+    text = utils.unban_notice_text(account["username"], tat_text, account["ban_type"])
+    try:
+        if account["photo_id"]:
+            await bot.send_photo(chat_id=chat_id, photo=account["photo_id"], caption=text)
+        else:
+            await bot.send_message(chat_id=chat_id, text=text)
+    except Exception:
+        logger.exception("Failed to send unban notice")
+
+
+async def verify_account(bot, account_id: int, owner_id: int) -> bool:
+    """
+    Runs one check for an active account and applies the two-hit rule.
+    Returns False only if the check itself failed (network/block).
+    """
+    account = database.get_account(account_id)
+    if not account or not account["active"]:
+        return True
+
+    ok, reachable = await check_profile(account["username"])
+    if not ok:
+        return False
+
+    if not reachable:
+        database.reset_check_hits(account_id)
+        return True
+
+    hits = database.increment_check_hits(account_id)
+    if hits >= config.CONFIRM_HITS:
+        finished_at = database.unban_account(account_id)
+        await send_unban_notice(bot, owner_id, account, finished_at)
+    return True
 
 
 async def run_periodic_check_job(context):
     if not config.PERIODIC_CHECK_ENABLED:
         return
-
-    accounts = database.all_active_accounts()
     owner_id = database.get_owner_id()
-    if not accounts or not owner_id:
+    accounts = database.all_active_accounts()
+    if not owner_id or not accounts:
         return
 
-    any_request_succeeded = False
-    async with httpx.AsyncClient() as client:
-        for acc in accounts:
-            ok, looks_available = await _check_one(client, acc["username"])
-            if ok:
-                any_request_succeeded = True
-                if looks_available:
-                    gm = database.gm_id(acc["id"])
-                    try:
-                        await context.bot.send_message(
-                            chat_id=owner_id,
-                            text=(
-                                f"👀 Possible change detected for @{acc['username']} ({gm}).\n"
-                                f"This is NOT confirmed — please verify manually, then run "
-                                f"/unban {acc['username']} if it's really back."
-                            ),
-                        )
-                    except Exception:
-                        logger.exception("Failed to send periodic-check alert")
+    any_ok = False
+    for acc in accounts:
+        if await verify_account(context.bot, acc["id"], owner_id):
+            any_ok = True
 
-    failures = database.record_check_result(any_request_succeeded or not accounts)
+    failures = database.record_check_result(any_ok)
     if failures == config.CHECK_FAILURE_ALERT_THRESHOLD:
         try:
             await context.bot.send_message(
                 chat_id=owner_id,
                 text=(
-                    "⚠️ The periodic Instagram check has failed repeatedly and may be "
-                    "blocked or broken. Automatic alerts are unreliable until this is "
-                    "resolved — please rely on manual checks for now."
+                    "⚠️ The periodic check keeps failing and may be blocked. "
+                    "Automatic detection is unreliable until it recovers."
                 ),
             )
         except Exception:
             logger.exception("Failed to send check-degraded alert")
+
+
+async def verify_job(context):
+    """One-off confirmation check scheduled after an account is added."""
+    owner_id = database.get_owner_id()
+    if owner_id:
+        await verify_account(context.bot, context.job.data, owner_id)
+
+
+def schedule_confirmation(job_queue, account_id: int):
+    if job_queue is None:
+        return
+    job_queue.run_once(verify_job, when=config.CONFIRM_DELAY_SECONDS, data=account_id)

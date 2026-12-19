@@ -1,5 +1,5 @@
 """
-Guts Monitor V2 - Formatting helpers
+Guts Monitor V2 - Formatting helpers and user-facing texts (English).
 """
 import config
 
@@ -22,14 +22,10 @@ def status_label(active: bool) -> str:
     return "Disabled" if active else "Unbanned"
 
 
-def unban_notice_text(username: str, gm_id: str, tat_text: str, ban_type: str) -> str:
-    """
-    Final agreed format — no 'UNBANNED' title line, no blank lines between fields.
-    Real newlines only (never literal \\n).
-    """
+def unban_notice_text(username: str, tat_text: str, ban_type: str) -> str:
+    """Final agreed format: no title line, no blank lines, no internal IDs."""
     return (
         f"🟢 You can use @{username} again.\n"
-        f"GM ID: {gm_id}\n"
         f"TAT: {tat_text}\n"
         f"Type: {ban_type}\n"
         f"By: {config.SIGNED_BY}"
@@ -37,12 +33,12 @@ def unban_notice_text(username: str, gm_id: str, tat_text: str, ban_type: str) -
 
 
 def not_authorized_text() -> str:
-    return "🚫 This bot is private. You are not authorized to use it."
+    return "🚫 This bot is private."
 
 
-def invalid_command_format_text(word: str) -> str:
-    return (
-        "⚠️ Invalid command format.\n"
-        "Please use \"/\" before commands.\n"
-        f"Example: \"/{word}\""
-    )
+def maintenance_text(eta: str) -> str:
+    return f"🛠 Guts is under maintenance.\nExpected back: {eta}"
+
+
+def invalid_command_format_text() -> str:
+    return "⚠️ Commands start with a slash (/). Add it before the command name."
