@@ -27,6 +27,17 @@ logger = logging.getLogger(__name__)
 PROFILE_URL = "https://www.instagram.com/{username}/"
 UNAVAILABLE_MARKERS = ("Sorry, this page isn't available", "page not found")
 
+# A page is only counted as "reachable" when it carries one of these -- actual
+# evidence of a live profile (follower/post data in the page's own metadata
+# or embedded JSON). A 200 response alone proves nothing: Instagram serves
+# generic login-wall / app-shell pages for unauthenticated requests that look
+# identical whether the account is active, disabled, or doesn't exist.
+REACHABLE_MARKERS = (
+    'property="og:description"',
+    '"edge_followed_by"',
+    '"graphql":{"user"',
+)
+
 
 async def check_profile(username: str) -> tuple[bool, bool]:
     """Returns (request_succeeded, looks_reachable)."""
@@ -45,8 +56,20 @@ async def check_profile(username: str) -> tuple[bool, bool]:
             )
         if resp.status_code == 404:
             return True, False
-        body = resp.text[:20000] if resp.status_code == 200 else ""
-        reachable = resp.status_code == 200 and not any(m in body for m in UNAVAILABLE_MARKERS)
+        if resp.status_code != 200:
+            # Anything other than a clean 200 (rate limit, redirect loop,
+            # server error) is not a confirmed result either way.
+            return True, False
+        if str(resp.url).rstrip("/").endswith("accounts/login"):
+            # Redirected to the login wall -- content below is generic and
+            # proves nothing about this specific username.
+            return True, False
+
+        body = resp.text[:40000]
+        if any(m in body for m in UNAVAILABLE_MARKERS):
+            return True, False
+
+        reachable = any(m in body for m in REACHABLE_MARKERS)
         return True, reachable
     except Exception:
         logger.exception("Profile check failed for %s", username)
