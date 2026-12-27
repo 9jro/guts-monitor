@@ -427,6 +427,20 @@ async def post_init(application: Application):
         BotCommand("help", "Show commands"),
     ])
 
+    # Confirms every restart (including one triggered by a fresh deploy) in
+    # Telegram, so an owner knows a code update actually took effect without
+    # having to check Railway's dashboard.
+    owner_id = database.get_owner_id()
+    if owner_id:
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(time.time())))
+        try:
+            await application.bot.send_message(
+                chat_id=owner_id,
+                text=f"🔄 Guts Monitor restarted and is running.\n{when}",
+            )
+        except Exception:
+            logger.exception("Failed to send startup notice")
+
 
 def main():
     if not config.BOT_TOKEN:
