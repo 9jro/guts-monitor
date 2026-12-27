@@ -5,6 +5,7 @@ Private, owner-only account monitor. See README_V2_AR.md for setup.
 import datetime
 import logging
 import random
+import re
 import time
 
 from telegram import BotCommand, Update
@@ -26,6 +27,18 @@ from keyboards import ban_type_keyboard, confirm_cancel_keyboard
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("guts_monitor")
+
+# Instagram's own rules: letters, digits, '.' and '_' only, 1-30 chars,
+# no leading/trailing dot, no consecutive dots.
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+
+
+def valid_username(username: str) -> bool:
+    if not USERNAME_RE.fullmatch(username):
+        return False
+    if username.startswith(".") or username.endswith(".") or ".." in username:
+        return False
+    return True
 
 
 # ---------------- access control & maintenance ----------------
@@ -198,6 +211,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if step == "username":
         username = raw.lstrip("@")
+        if not valid_username(username):
+            await update.message.reply_text(
+                "⚠️ Invalid username. Only letters, numbers, '.' and '_' are allowed "
+                "(1-30 characters, no leading/trailing dot, no double dots). Send it again."
+            )
+            return
         if database.username_exists(username):
             await update.message.reply_text("⚠️ This username was added before.")
         context.user_data["username"] = username

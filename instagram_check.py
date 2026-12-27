@@ -14,6 +14,7 @@ Flow:
   - If the check mechanism fails repeatedly, the owner is alerted once.
 """
 import logging
+from urllib.parse import quote
 
 import httpx
 
@@ -30,9 +31,14 @@ UNAVAILABLE_MARKERS = ("Sorry, this page isn't available", "page not found")
 async def check_profile(username: str) -> tuple[bool, bool]:
     """Returns (request_succeeded, looks_reachable)."""
     try:
+        # quote() prevents characters like '#', '?' or '/' in the username
+        # from being treated as part of the URL's structure (e.g. a fragment
+        # that gets silently dropped, turning the request into a request for
+        # instagram.com's homepage instead of a 404).
+        safe_username = quote(username, safe="")
         async with httpx.AsyncClient() as client:
             resp = await client.get(
-                PROFILE_URL.format(username=username),
+                PROFILE_URL.format(username=safe_username),
                 headers={"User-Agent": "Mozilla/5.0"},
                 timeout=10,
                 follow_redirects=True,
